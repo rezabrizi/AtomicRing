@@ -43,8 +43,8 @@ public:
           mBlocks(std::make_unique<Block[]>(sz)){}
     ~SPSC_Q() = default;
 
-    template <typename Callback>
-    Result Write(MessageSize size, Callback&& c){
+    template <typename Callback = WriteCallback>
+    Result Write(MessageSize size, Callback c){
         // This ensures that only one writer can write by having an atomic blockIndex and using fetch_add
         const uint64_t rawIndex = mHeader.mBlockCounter.fetch_add(1, std::memory_order_relaxed);
         const uint64_t blockIndex = mMask ? (rawIndex & mMask) : (rawIndex % mSz);
@@ -83,10 +83,11 @@ public:
         currBlock.unread.store(true, std::memory_order_release);
 
         // at this point the version will be even because we made sure in the if statement
-        const BlockVersion prevVersion = haveVersion
-            ? expectedVersion
-            : currBlock.mVersion.load(std::memory_order_relaxed);
-        currBlock.mVersion.store(prevVersion + 1, std::memory_order_release);
+        if (haveVersion) {
+            currBlock.mVersion.store(expectedVersion + 1, std::memory_order_release);
+        } else {
+            currBlock.mVersion.fetch_add(1, std::memory_order_acq_rel);
+        }
         return Result::SUCCESS;
     }
 

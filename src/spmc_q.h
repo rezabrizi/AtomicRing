@@ -43,8 +43,8 @@ public:
           mBlocks(std::make_unique<Block[]>(sz)){}
     ~SPMC_Q()=default;
 
-    template <typename Callback>
-    void Write(MessageSize size, Callback&& c){
+    template <typename Callback = WriteCallback>
+    void Write(MessageSize size, Callback c){
         // Single-producer advance without atomic RMW; bitmask when capacity is a power of two.
         const uint64_t rawIndex = mHeader.mBlockCounter.load(std::memory_order_relaxed);
         mHeader.mBlockCounter.store(rawIndex + 1, std::memory_order_relaxed);
