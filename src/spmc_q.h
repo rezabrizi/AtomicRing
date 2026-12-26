@@ -7,6 +7,7 @@
 #pragma once
 
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <atomic>
 #include <memory>
@@ -36,18 +37,25 @@ struct Header
 
 class SPMC_Q {
 public:
-    SPMC_Q(size_t sz): mSz(sz), mBlocks( std::make_unique<Block[]>(sz)){}
+    SPMC_Q(size_t sz)
+        : mSz(sz),
+          mMask((sz > 0 && (sz & (sz - 1)) == 0) ? (sz - 1) : 0),
+          mBlocks(std::make_unique<Block[]>(sz)){}
     ~SPMC_Q()=default;
 
-    void Write(MessageSize size, WriteCallback c){
-        // the next block index to write to
-        uint64_t blockIndex = mHeader.mBlockCounter.fetch_add(1, std::memory_order_acquire) % mSz;
+    template <typename Callback = WriteCallback>
+    void Write(MessageSize size, Callback c){
+        // Single-producer advance without atomic RMW; bitmask when capacity is a power of two.
+        const uint64_t rawIndex = mHeader.mBlockCounter.load(std::memory_order_relaxed);
+        mHeader.mBlockCounter.store(rawIndex + 1, std::memory_order_relaxed);
+        const uint64_t blockIndex = mMask ? (rawIndex & mMask) : (rawIndex % mSz);
         Block &block = mBlocks[blockIndex];
 
-        BlockVersion currentVersion = block.mVersion.load(std::memory_order_acquire) + 1;
+        const BlockVersion prevVersion = block.mVersion.load(std::memory_order_acquire);
+        BlockVersion currentVersion = prevVersion + 1;
         // If the block has been written to before, it has an odd version
         // we need to make its version even before writing begins to indicate that writing is in progress
-        if (block.mVersion.load(std::memory_order_acquire) % 2 == 1){
+        if ((prevVersion & 1u) != 0){
             // make the version even
             block.mVersion.store(currentVersion, std::memory_order_release);
             // store the newVersion used for after the writing is done
@@ -65,9 +73,9 @@ public:
         // Block
         Block &block = mBlocks[blockIndex];
         // Block version
-        BlockVersion version = block.mVersion.load(std::memory_order_acquire);
+        const BlockVersion version = block.mVersion.load(std::memory_order_acquire);
         // Read when version is odd
-        if(version % 2 == 1){
+        if((version & 1u) != 0){
             // Size of the data
             size = block.mSize.load(std::memory_order_acquire);
             // Perform the read
@@ -87,5 +95,6 @@ public:
 private:
     Header mHeader;
     size_t mSz;
+    size_t mMask;
     std::unique_ptr<Block[]> mBlocks;
 };

@@ -37,18 +37,25 @@ struct Header{
 class SPSC_Q {
 public:
 
-    SPSC_Q(size_t sz): mSz(sz), mBlocks(std::make_unique<Block[]>(sz)){}
+    SPSC_Q(size_t sz)
+        : mSz(sz),
+          mMask((sz > 0 && (sz & (sz - 1)) == 0) ? (sz - 1) : 0),
+          mBlocks(std::make_unique<Block[]>(sz)){}
     ~SPSC_Q() = default;
 
-    Result Write(MessageSize size, WriteCallback c){
+    template <typename Callback = WriteCallback>
+    Result Write(MessageSize size, Callback c){
         // This ensures that only one writer can write by having an atomic blockIndex and using fetch_add
-        uint64_t blockIndex = mHeader.mBlockCounter.fetch_add(1, std::memory_order_acq_rel) % mSz;
+        const uint64_t rawIndex = mHeader.mBlockCounter.fetch_add(1, std::memory_order_relaxed);
+        const uint64_t blockIndex = mMask ? (rawIndex & mMask) : (rawIndex % mSz);
         // Get the current Block
         Block &currBlock = mBlocks[blockIndex];
 
         // We want to set `unread` to false
         // If we succeed then we can write to the block safely
         bool expectedUnread = true;
+        BlockVersion expectedVersion = 0;
+        bool haveVersion = false;
         if (!currBlock.unread.compare_exchange_strong(expectedUnread, false, std::memory_order_acquire)){
             // if we didn't succeed and `unread` was already false then the version should be even
             // because either the version was just 0 meaning no writes or reads
@@ -57,10 +64,11 @@ public:
 
             // HOWEVER, if we failed to set unread to false because the reader thread set `unread` to false first
             // AND the read is still happening then version is still odd so we CANNOT proceed with writing
-            BlockVersion expectedVersion = currBlock.mVersion.load(std::memory_order_acquire);
-            if (expectedVersion % 2 == 1){
+            expectedVersion = currBlock.mVersion.load(std::memory_order_acquire);
+            if ((expectedVersion & 1u) != 0){
                 return Result::ERROR;
             }
+            haveVersion = true;
         }
 
         // Copying the data and setting the size and marking the block as ready to read
@@ -75,16 +83,20 @@ public:
         currBlock.unread.store(true, std::memory_order_release);
 
         // at this point the version will be even because we made sure in the if statement
-        currBlock.mVersion += 1;
+        if (haveVersion) {
+            currBlock.mVersion.store(expectedVersion + 1, std::memory_order_release);
+        } else {
+            currBlock.mVersion.fetch_add(1, std::memory_order_acq_rel);
+        }
         return Result::SUCCESS;
     }
 
 
     bool read(int index, uint8_t* data, MessageSize& size){
         Block &block = mBlocks[index];
-        BlockVersion version = block.mVersion.load(std::memory_order_acquire);
+        const BlockVersion version = block.mVersion.load(std::memory_order_acquire);
         // Can only read if the version is odd
-        if (version % 2 == 1){
+        if ((version & 1u) != 0){
             bool expected = true;
             // change the unread to false
             if (block.unread.compare_exchange_strong(expected, false, std::memory_order_acquire)){
@@ -105,6 +117,7 @@ public:
 
 private:
     size_t mSz;
+    size_t mMask;
     Header mHeader;
     std::unique_ptr<Block[]> mBlocks;
 };
